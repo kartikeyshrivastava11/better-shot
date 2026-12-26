@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Better Shot</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
+#wrap{position:relative;width:100%;height:100%}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#hud{position:absolute;top:calc(env(safe-area-inset-top,0px) + 12px);left:0;right:0;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;padding:0 12px}
+.chip{background:rgba(0,0,0,.5);border:1px solid #fff5;border-radius:20px;padding:8px 14px;font-size:14px;color:#fff}
+.chip.on{background:#fff;color:#000}
+#cue{position:absolute;bottom:130px;left:12px;right:12px;text-align:center;font-size:18px;font-weight:700;text-shadow:0 1px 4px #000;min-height:28px;padding:10px;border-radius:14px;background:rgba(0,0,0,.35)}
+#cue.good{color:#4f4}
+#cue.warn{color:#ffd24d}
+#bottom{position:absolute;bottom:0;left:0;right:0;padding:16px 24px calc(20px + env(safe-area-inset-bottom,0px));display:flex;justify-content:space-between;align-items:center;background:linear-gradient(transparent,rgba(0,0,0,.6))}
+#shutter{width:76px;height:76px;border-radius:50%;border:4px solid #fff;background:transparent;margin:0 auto}
+#shutter::after{content:"";display:block;width:58px;height:58px;border-radius:50%;background:#fff;margin:5px auto}
+#shutter:active::after{background:#ccc}
+.side{width:56px}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .2s}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+
+  <div id="hud">
+    <button class="chip on" id="btnGuide">Subject guide</button>
+    <button class="chip on" id="btnGrid">Thirds</button>
+    <button class="chip on" id="btnPhi">Golden</button>
+    <button class="chip" id="btnLevel">Level</button>
+    <button class="chip" id="btnFlip">Flip</button>
+  </div>
+
+  <div id="cue">Loading AI model…</div>
+
+  <div id="bottom">
+    <div class="side"></div>
+    <button id="shutter" aria-label="Take photo"></button>
+    <div class="side"></div>
+  </div>
+  <div id="flash"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+
+<script>
+const video = document.getElementById('cam');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const cueEl = document.getElementById('cue');
+const flash = document.getElementById('flash');
+const work = document.createElement('canvas');
+const wctx = work.getContext('2d', { willReadFrequently: true });
+
+let facing = 'environment';
+let stream = null;
+let model = null;
+let showGuide = true, showGrid = true, showPhi = true, showLevel = true;
+let subject = null;        // {x1,y1,x2,y2,label} in screen pixels
+let target = null;         // [x,y] normalized 0..1
+let edgeCenter = null;     // fallback when nothing is detected
+let roll = 0;              // phone tilt left/right in degrees
+let tiltOn = false;
+let cue = { text: '', kind: '' };
+
+const THIRDS = [[1/3,1/3],[2/3,1/3],[1/3,2/3],[2/3,2/3]];
+const GOLDEN = [[0.382,0.382],[0.618,0.382],[0.382,0.618],[0.618,0.618]];
+const TILT_LIMIT = 4;      // degrees before "Level phone" appears
+const POINT_LIMIT = 0.05;  // distance from a power point that counts as placed
+
+function cropRect() {
+  const sw = innerWidth, sh = innerHeight;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(sw / vw, sh / vh);
+  const cw = sw / s, ch = sh / s;
+  return { x: (vw - cw) / 2, y: (vh - ch) / 2, w: cw, h: ch };
+}
+
+function toScreen(x, y) {
+  const r = cropRect();
+  return [(x - r.x) * innerWidth / r.w, (y - r.y) * innerHeight / r.h];
+}
+
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+  } catch (e) {
+    cueEl.textContent = 'Camera blocked. Allow camera access in browser settings, then reload.';
+  }
+}
+
+async function loadModel() {
+  try {
+    cueEl.textContent = 'Loading AI model (first time only)…';
+    model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    cueEl.textContent = 'Point at your subject';
+  } catch (e) {
+    cueEl.textContent = 'AI model failed to load. Check internet, then reload.';
+  }
+}
+
+// Tilt sensor. iPhone needs permission, requested from a tap.
+async function enableTilt() {
+  if (tiltOn) return;
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function') {
+    const r = await DeviceOrientationEvent.requestPermission().catch(() => 'denied');
+    if (r !== 'granted') return;
+  }
+  window.addEventListener('deviceorientation', e => {
+    if (e.gamma != null) roll = e.gamma;
+  });
+  tiltOn = true;
+}
+// First tap anywhere turns tilt on (iPhone requires a tap to ask permission)
+document.addEventListener('click', enableTilt, { once: true });
+
+async function detectSubject() {
+  if (!model || !video.videoWidth) return;
+  const preds = await model.detect(video);
+  const people = preds.filter(p => p.class === 'person' && p.score > 0.5);
+  const others = preds.filter(p => p.class !== 'person' && p.score > 0.5);
+  const pick = (people.length ? people : others)
+    .sort((a, b) => (b.bbox[2] * b.bbox[3]) - (a.bbox[2] * a.bbox[3]))[0];
+
+  if (pick) {
+    const [bx, by, bw, bh] = pick.bbox;
+    const [x1, y1] = toScreen(bx, by);
+    const [x2, y2] = toScreen(bx + bw, by + bh);
+    subject = { x1, y1, x2, y2, label: pick.class };
+  } else {
+    subject = null;
+  }
+}
+
+function findEdgeCenter() {
+  const r = cropRect();
+  const ww = 160, wh = Math.round(160 * innerHeight / innerWidth);
+  work.width = ww; work.height = wh;
+  wctx.drawImage(video, r.x, r.y, r.w, r.h, 0, 0, ww, wh);
+  const d = wctx.getImageData(0, 0, ww, wh).data;
+  const L = new Float32Array(ww * wh);
+  for (let i = 0, p = 0; i < L.length; i++, p += 4)
+    L[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+  let wsum = 0, mx = 0, my = 0;
+  for (let y = 1; y < wh - 1; y++)
+    for (let x = 1; x < ww - 1; x++) {
+      const i = y * ww + x;
+      const g = Math.abs(L[i + 1] - L[i - 1]) + Math.abs(L[i + ww] - L[i - ww]);
+      wsum += g; mx += g * x; my += g * y;
+    }
+  edgeCenter = wsum ? { x: mx / wsum / ww, y: my / wsum / wh } : { x: 0.5, y: 0.5 };
+}
+
+function drawLine(x1, y1, x2, y2) {
+  octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.stroke();
+}
+
+function drawArrow(x1, y1, x2, y2, color) {
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  const head = 22;
+  octx.strokeStyle = color; octx.fillStyle = color; octx.lineWidth = 4;
+  octx.beginPath(); octx.moveTo(x1, y1); octx.lineTo(x2, y2); octx.stroke();
+  octx.beginPath();
+  octx.moveTo(x2, y2);
+  octx.lineTo(x2 - head * Math.cos(ang - 0.45), y2 - head * Math.sin(ang - 0.45));
+  octx.lineTo(x2 - head * Math.cos(ang + 0.45), y2 - head * Math.sin(ang + 0.45));
+  octx.closePath(); octx.fill();
+}
+
+// Name the nearest power point, e.g. "top-left"
+function pointName(p) {
+  const h = p[0] < 0.5 ? 'left' : 'right';
+  const v = p[1] < 0.5 ? 'top' : 'bottom';
+  return `${v}-${h}`;
+}
+
+// Combine tilt, size, and power point distance into ONE cue, by priority
+function computeGuidance() {
+  const W = innerWidth, H = innerHeight;
+  const points = showPhi ? GOLDEN : THIRDS;
+
+  let cx, cy, sizeRatio = 0;
+  if (subject) {
+    cx = (subject.x1 + subject.x2) / 2 / W;
+    cy = (subject.y1 + subject.y2) / 2 / H;
+    sizeRatio = ((subject.x2 - subject.x1) * (subject.y2 - subject.y1)) / (W * H);
+  } else {
+    if (!edgeCenter) findEdgeCenter();
+    cx = edgeCenter.x; cy = edgeCenter.y;
+  }
+
+  let best = points[0], bestD = Infinity;
+  points.forEach(p => {
+    const d = Math.hypot(p[0] - cx, p[1] - cy);
+    if (d < bestD) { bestD = d; best = p; }
+  });
+  target = best;
+
+  const levelOk = Math.abs(roll) <= TILT_LIMIT;
+  const sizeOk = !subject || (sizeRatio >= 0.08 && sizeRatio <= 0.75);
+  const pointOk = bestD < POINT_LIMIT;
+
+  // Priority: tilt first, then size, then power point
+  if (showLevel && tiltOn && !levelOk) {
+    cue = { text: 'Level phone', kind: 'warn' };
+  } else if (!subject) {
+    cue = { text: 'Aim at a person or object', kind: 'warn' };
+  } else if (sizeRatio < 0.08) {
+    cue = { text: 'Move closer', kind: 'warn' };
+  } else if (sizeRatio > 0.75) {
+    cue = { text: 'Step back', kind: 'warn' };
+  } else if (!pointOk) {
+    cue = { text: `Move to ${pointName(best)} point`, kind: 'warn' };
+  } else {
+    cue = { text: `${subject.label} well placed ✓`, kind: 'good' };
+  }
+
+  cueEl.textContent = cue.text;
+  cueEl.className = cue.kind;
+}
+
+function drawOverlay() {
+  const W = overlay.width = innerWidth;
+  const H = overlay.height = innerHeight;
+  octx.clearRect(0, 0, W, H);
+  octx.lineWidth = 1;
+
+  if (showGrid) {
+    octx.strokeStyle = 'rgba(255,255,255,.5)';
+    for (let i = 1; i < 3; i++) {
+      drawLine(W * i / 3, 0, W * i / 3, H);
+      drawLine(0, H * i / 3, W, H * i / 3);
+    }
+  }
+  if (showPhi) {
+    octx.strokeStyle = 'rgba(255,196,64,.7)';
+    [0.382, 0.618].forEach(p => {
+      drawLine(W * p, 0, W * p, H);
+      drawLine(0, H * p, W, H * p);
+    });
+  }
+  if (!showGuide) return;
+
+  const good = cue.kind === 'good';
+  if (subject) {
+    octx.strokeStyle = good ? '#4f4' : '#fff';
+    octx.lineWidth = 3;
+    octx.strokeRect(subject.x1, subject.y1, subject.x2 - subject.x1, subject.y2 - subject.y1);
+    octx.lineWidth = 1;
+  }
+  if (!target) return;
+
+  const tx = target[0] * W, ty = target[1] * H;
+  octx.strokeStyle = good ? '#4f4' : '#fff';
+  octx.lineWidth = 2;
+  octx.beginPath(); octx.arc(tx, ty, 16, 0, Math.PI * 2); octx.stroke();
+
+  if (!good) {
+    const sx = subject ? (subject.x1 + subject.x2) / 2 : edgeCenter.x * W;
+    const sy = subject ? (subject.y1 + subject.y2) / 2 : edgeCenter.y * H;
+    const dist = Math.hypot(tx - sx, ty - sy);
+    if (dist > 30) {
+      const k = (dist - 30) / dist;
+      drawArrow(sx, sy, sx + (tx - sx) * k, sy + (ty - sy) * k, '#ffd24d');
+    }
+  }
+}
+
+let busy = false;
+async function loop() {
+  if (!busy && video.readyState >= 2) {
+    busy = true;
+    try {
+      await detectSubject();
+      if (!subject) findEdgeCenter();
+      computeGuidance();
+      drawOverlay();
+    } catch (e) { /* skip this frame */ }
+    busy = false;
+  }
+  setTimeout(loop, 300);
+}
+
+async function takePhoto() {
+  if (!video.videoWidth) return;
+  flash.style.opacity = 1;
+  setTimeout(() => flash.style.opacity = 0, 150);
+
+  const r = cropRect();
+  const c = document.createElement('canvas');
+  c.width = Math.round(r.w);
+  c.height = Math.round(r.h);
+  c.getContext('2d').drawImage(video, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
+
+  c.toBlob(async blob => {
+    const name = 'photo-' + Date.now() + '.jpg';
+    const file = new File([blob], name, { type: 'image/jpeg' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; }
+      catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+  }, 'image/jpeg', 0.95);
+}
+
+document.getElementById('btnGuide').onclick = e => {
+  showGuide = !showGuide; e.target.classList.toggle('on', showGuide); drawOverlay();
+};
+document.getElementById('btnGrid').onclick = e => {
+  showGrid = !showGrid; e.target.classList.toggle('on', showGrid); drawOverlay();
+};
+document.getElementById('btnPhi').onclick = e => {
+  showPhi = !showPhi; e.target.classList.toggle('on', showPhi);
+  computeGuidance(); drawOverlay();
+};
+document.getElementById('btnLevel').onclick = async e => {
+  showLevel = !showLevel;
+  if (showLevel) await enableTilt();
+  e.target.classList.toggle('on', showLevel);
+};
+document.getElementById('btnFlip').onclick = () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  startCam();
+};
+document.getElementById('shutter').onclick = takePhoto;
+window.addEventListener('resize', drawOverlay);
+
+startCam();
+loadModel().then(() => loop());
+</script>
+</body>
+</html>
