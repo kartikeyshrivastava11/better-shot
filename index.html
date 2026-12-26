@@ -349,3 +349,10 @@ loadModel().then(() => loop());
 </script>
 </body>
 </html>
+
+Update my current Better Shot index.html with these 4 fixes while keeping all existing buttons and layout:
+1. Smooth/debounce the target ring and yellow arrow so they stop jumping every frame, and require 2-3 aligned frames before turning green.
+2. Fix the stuck "Level phone" cue so it only shows when the Level toggle is ON and device orientation data is valid.
+3. Lower the COCO-SSD person confidence threshold slightly (0.35–0.4) and run detection every 500ms with a single-flight guard so it locks onto subjects more reliably on a 6GB RAM Android phone.
+4. Add a tiny status indicator showing "AI ready", "Locked", or "No subject".
+Return the complete updated index.html in one code block.
